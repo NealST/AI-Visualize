@@ -1,0 +1,97 @@
+[package]
+name = "vector-lens"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "High-performance AI data visualization engine (RAG vector spaces & Agent traces) for macOS (Metal) and the Web (WebGPU / WebGL2)."
+
+[lib]
+# `cdylib` for wasm-pack / wasm-bindgen, `rlib` so the native binary can link the library.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "vector-lens"
+path = "src/main.rs"
+
+# ---------------------------------------------------------------------------
+# Shared dependencies (native + web)
+# ---------------------------------------------------------------------------
+[dependencies]
+# Rendering: Metal/Vulkan/DX12 natively, WebGPU in the browser (no WebGL
+# fallback: storage buffers and compute shaders are required).
+wgpu = "30"
+winit = "0.30.13"
+# egui 0.37 no longer bundles fonts by default.
+egui = { version = "0.37", features = ["default_fonts"] }
+# Default features would re-enable wgpu's WebGL backend.
+egui-wgpu = { version = "0.37", default-features = false, features = ["fragile-send-sync-non-atomic-wasm", "macos-window-resize-jitter-fix"] }
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `std::time::Instant` panics on wasm32; web-time is a drop-in replacement.
+web-time = "1.1"
+anyhow = "1"
+bytes = "1"
+# Columnar data. Default features are off to avoid C dependencies: the codecs
+# enabled here (snappy, gzip, lz4) are pure Rust and work on wasm32. zstd wraps
+# a C library: always on natively, opt-in for the web via `web-zstd`.
+arrow = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-rust_backend", "lz4"] }
+
+# ---------------------------------------------------------------------------
+# Native desktop (macOS Metal, plus Windows/Linux for free)
+# ---------------------------------------------------------------------------
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+egui-winit = "0.37"
+pollster = "1"
+parquet = { version = "60", default-features = false, features = ["zstd"] }
+env_logger = "0.11"
+
+# ---------------------------------------------------------------------------
+# Web (wasm32-unknown-unknown)
+# ---------------------------------------------------------------------------
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Native clipboard / x11 / wayland integrations are meaningless in the browser.
+egui-winit = { version = "0.37", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Node",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    # Worker-side range reads (src/range_reader.rs)
+    "Blob",
+    "FileReaderSync",
+    "XmlHttpRequest",
+    "XmlHttpRequestResponseType",
+] }
+console_log = "1.0"
+console_error_panic_hook = "0.1"
+
+[features]
+# Enable zstd-compressed Parquet in the wasm build. Needs a wasm-capable clang
+# (e.g. Homebrew LLVM) to compile zstd's C sources; see README.
+web-zstd = ["parquet/zstd"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Keep debug builds interactive: 100k+ point generation and wgpu validation are
+# painfully slow without optimizations.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[dev-dependencies]
+# Validates shader.wgsl (both node-fetch variants) in unit tests, so WGSL errors
+# surface in `cargo test` rather than at runtime pipeline creation.
+naga = { version = "30", features = ["wgsl-in"] }

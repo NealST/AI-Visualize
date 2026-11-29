@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VectorLens</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+      }
+      /* winit observes the canvas' CSS size and resizes the WebGPU surface to match. */
+      #canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        outline: none;
+        touch-action: none;
+      }
+      #canvas.drag-over {
+        box-shadow: inset 0 0 0 3px #00e6ff;
+      }
+      #message {
+        position: fixed;
+        inset: 40% 10% auto;
+        color: #ff6b6b;
+        font: 16px/1.5 system-ui, sans-serif;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas" tabindex="0"></canvas>
+    <div id="message" hidden></div>
+    <script type="module">
+      // Built with: wasm-pack build --target web --release
+      import init, {
+        load_parquet_from_web,
+        load_file_from_web,
+        load_nodes_from_web,
+        notify_loading,
+        report_load_error,
+      } from "./pkg/vector_lens.js";
+
+      await init();
+
+      // ---- Background parsing worker (worker.js) -----------------------------
+      // Parquet is parsed off the main thread with on-demand range reads; the
+      // render loop never stalls and files larger than memory work. If module
+      // workers are unavailable we fall back to parsing on the main thread.
+      let worker = null;
+      let nextId = 0;
+      const pending = new Map();
+      try {
+        worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+        worker.onmessage = ({ data }) => {
+          const request = pending.get(data.id);
+          if (!request) return;
+          pending.delete(data.id);
+          data.ok ? request.resolve(data) : request.reject(new Error(data.error));
+        };
+        worker.onerror = (event) => {
+          console.warn("[VectorLens] parsing worker failed; using the main thread", event);
+          worker = null;
+          for (const request of pending.values()) request.reject(Object.assign(new Error("worker crashed"), { workerCrashed: true }));
+          pending.clear();
+        };
+      } catch (err) {
+        console.warn("[VectorLens] module workers unsupported; using the main thread", err);
+      }
+
+      function parseInWorker(message) {
+        return new Promise((resolve, reject) => {
+          const id = ++nextId;
+          pending.set(id, { resolve, reject });
+          worker.postMessage({ id, ...message });
+        });
+      }
+
+      // `source` is { file } or { url }; `readAll` loads the whole file for the fallback path.
+      async function loadParquet(name, size, source, readAll) {
+        notify_loading(name);
+        if (worker) {
+          try {
+            const result = await parseInWorker(source);
+            const nodes = load_nodes_from_web(result.nodes, result.ids, result.transform, name, result.fileSize, result.summary);
+            console.info(`[VectorLens] ${name}: ${nodes.toLocaleString()} nodes (${result.summary})`);
+            return;
+          } catch (err) {
+            if (!err.workerCrashed) {
+              report_load_error(name, size, err.message);
+              console.error(`[VectorLens] ${name}:`, err);
+              return;
+            }
+          }
+        }
+        try {
+          const nodes = load_parquet_from_web(await readAll(), name);
+          console.info(`[VectorLens] ${name}: ${nodes.toLocaleString()} nodes (main thread)`);
+        } catch (err) {
+          // load_parquet_from_web already reported the error in the panel.
+          console.error(`[VectorLens] ${name}:`, err);
+        }
+      }
+
+      // ---- HTML5 drag & drop ---------------------------------------------------
+      const canvas = document.getElementById("canvas");
+      canvas.addEventListener("dragover", (event) => {
+        event.preventDefault(); // required to allow dropping
+        event.dataTransfer.dropEffect = "copy";
+        canvas.classList.add("drag-over");
+      });
+      canvas.addEventListener("dragleave", () => canvas.classList.remove("drag-over"));
+      canvas.addEventListener("drop", async (event) => {
+        event.preventDefault();
+        canvas.classList.remove("drag-over");
+        for (const file of event.dataTransfer.files) {
+          if (/\.parquet$/i.test(file.name)) {
+            // The File is a lazy handle: the worker reads only the byte ranges it needs.
+            await loadParquet(file.name, file.size, { file }, async () => new Uint8Array(await file.arrayBuffer()));
+          } else {
+            try {
+              load_file_from_web(file.name, new Uint8Array(await file.arrayBuffer()));
+            } catch (err) {
+              console.error(`[VectorLens] ${file.name}:`, err);
+            }
+          }
+        }
+      });
+
+      // ---- ?data=<url>: stream a remote Parquet file via HTTP Range requests ----
+      const dataParam = new URLSearchParams(location.search).get("data");
+      if (dataParam) {
+        const url = new URL(dataParam, location.href).href;
+        const name = decodeURIComponent(new URL(url).pathname.split("/").pop() || "remote.parquet");
+        loadParquet(name, 0, { url }, async () => new Uint8Array(await (await fetch(url)).arrayBuffer()));
+      }
+    </script>
+  </body>
+</html>
