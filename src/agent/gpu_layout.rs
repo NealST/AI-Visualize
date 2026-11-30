@@ -1,5 +1,9 @@
 //! GPU force layout for agent flow graphs (`layout.wgsl`).
 //!
+//! Repulsion is exact all-pairs (tiled n-body) for graphs up to
+//! [`EXACT_LIMIT`] nodes and a Barnes-Hut-style grid-pyramid approximation
+//! above that, which costs O(n) per iteration instead of O(n^2).
+//!
 //! Node state lives in two storage buffers used ping-pong (one simulation
 //! iteration reads A and writes B, the next reads B and writes A). An even
 //! number of iterations runs per frame, so the current state is always in A
@@ -25,16 +29,85 @@ const WORKGROUP: u32 = 256;
 /// Max simulation iterations per frame while unsettled. Must be even (ping-pong ends in A).
 pub const ITERATIONS_PER_FRAME: usize = 8;
 const _: () = assert!(ITERATIONS_PER_FRAME.is_multiple_of(2));
+/// Above this many nodes repulsion uses the grid pyramid instead of exact all-pairs.
+pub const EXACT_LIMIT: u32 = 4_096;
+/// Max pyramid levels (fine grid 64 -> 32 -> 16 -> 8 -> 4).
+const MAX_LEVELS: usize = 8;
+/// Coarsest pyramid level resolution.
+const TOP_GRID: u32 = 4;
 
-/// Iterations per frame for `n` nodes. Repulsion is exact all-pairs (O(n^2)):
-/// measured on an Apple M5, one iteration costs ~0.27 ms at 2k nodes and
-/// ~1.7 ms at 10k, so larger graphs run fewer iterations per frame (always an
-/// even number) to keep rendering smooth; they just settle over more frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepulsionMode {
+    /// All pairs, tiled through workgroup memory.
+    Exact,
+    /// Barnes-Hut-style grid pyramid with `grid_size`^3 fine cells.
+    Grid { grid_size: u32 },
+}
+
+impl RepulsionMode {
+    pub fn for_nodes(n: u32) -> Self {
+        match n {
+            0..=EXACT_LIMIT => Self::Exact,
+            // Finer grid for big graphs keeps near-field cells small.
+            ..=30_000 => Self::Grid { grid_size: 32 },
+            _ => Self::Grid { grid_size: 64 },
+        }
+    }
+
+    fn grid_size(self) -> u32 {
+        match self {
+            Self::Exact => TOP_GRID,
+            Self::Grid { grid_size } => grid_size,
+        }
+    }
+}
+
+/// Iterations per frame (always even), chosen so one frame's layout work
+/// stays around 4 ms on an Apple M5 (see `bench_gpu_layout`); bigger graphs
+/// simply settle over more frames.
 pub fn iterations_for(n: u32) -> usize {
     match n {
         0..=3_000 => ITERATIONS_PER_FRAME,
-        3_001..=8_000 => 4,
+        3_001..=EXACT_LIMIT => 4,
+        ..=40_000 => 4,
         _ => 2,
+    }
+}
+
+/// Pyramid level sizes (cells per axis), fine to coarse, and their offsets in `levels`.
+fn pyramid(grid_size: u32) -> (Vec<u32>, Vec<u32>, u64) {
+    let mut sizes = Vec::new();
+    let mut size = grid_size;
+    while size >= TOP_GRID && sizes.len() < MAX_LEVELS {
+        sizes.push(size);
+        size /= 2;
+    }
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut total = 0u64;
+    for &s in &sizes {
+        offsets.push(total as u32);
+        total += (s as u64).pow(3);
+    }
+    (sizes, offsets, total)
+}
+
+/// Simulation constants (overridable in tests to isolate forces).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Physics {
+    pub layer_pull: f32,
+    pub depth_pull: f32,
+    pub center_pull: f32,
+    pub damping: f32,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Self {
+            layer_pull: flow::LAYER_PULL,
+            depth_pull: flow::DEPTH_PULL,
+            center_pull: flow::CENTER_PULL,
+            damping: flow::DAMPING,
+        }
     }
 }
 
@@ -66,11 +139,20 @@ struct LayoutParams {
     center_pull: f32,
     damping: f32,
     target_half_extent: f32,
-    _pad: [f32; 3],
+    grid_size: u32,
+    level_count: u32,
+    coarsen_level: u32,
+    level_offsets: [u32; 8],
 }
 
 const _: () = assert!(size_of::<LayoutNode>() == 32);
-const _: () = assert!(size_of::<LayoutParams>() == 48);
+const _: () = assert!(size_of::<LayoutParams>() == 80);
+
+// Uniform slots (dynamic offsets): one per iteration, one per pyramid level
+// build, one for bounds / write-out.
+const COARSEN_SLOT: usize = ITERATIONS_PER_FRAME;
+const OUT_SLOT: usize = COARSEN_SLOT + MAX_LEVELS;
+const PARAM_SLOTS: usize = OUT_SLOT + 1;
 
 const READ_IDLE: u8 = 0;
 const READ_COPIED: u8 = 1;
@@ -121,8 +203,28 @@ fn storage_buffer<T: Pod>(device: &wgpu::Device, label: &str, data: &[T], extra:
     })
 }
 
+/// Compute pipelines of the grid-pyramid build, in dispatch order.
+struct GridPipelines {
+    clear: wgpu::ComputePipeline,
+    bin: wgpu::ComputePipeline,
+    scan: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+    level0: wgpu::ComputePipeline,
+    coarsen: wgpu::ComputePipeline,
+    step: wgpu::ComputePipeline,
+}
+
 pub struct GpuFlowLayout {
     step_pipeline: wgpu::ComputePipeline,
+    grid: GridPipelines,
+    mode: RepulsionMode,
+    level_sizes: Vec<u32>,
+    level_offsets: Vec<u32>,
+    /// Grid build bind groups reading state A / state B.
+    build_groups: [wgpu::BindGroup; 2],
+    pub(crate) physics: Physics,
+    /// Test hook: fixed iterations per frame (must be even).
+    pub(crate) iterations_override: Option<usize>,
     bounds_pipeline: wgpu::ComputePipeline,
     write_nodes_pipeline: wgpu::ComputePipeline,
     write_edges_pipeline: wgpu::ComputePipeline,
@@ -156,7 +258,20 @@ impl GpuFlowLayout {
         };
         let step_layout = layout(
             "layout step",
-            &[params_entry(), storage_entry(1, true), storage_entry(2, false), storage_entry(3, true), storage_entry(4, true)],
+            &[
+                params_entry(),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(7, true),
+                storage_entry(11, true),
+                storage_entry(12, true),
+            ],
+        );
+        let build_layout = layout(
+            "layout grid build",
+            &[params_entry(), storage_entry(5, true), storage_entry(7, true), storage_entry(13, false), storage_entry(14, false), storage_entry(15, false)],
         );
         let bounds_layout = layout("layout bounds", &[params_entry(), storage_entry(5, true), storage_entry(6, false)]);
         let out_layout = layout(
@@ -202,11 +317,27 @@ impl GpuFlowLayout {
         let bounds = storage_buffer(device, "layout bounds", &[[0.0f32; 4]; 2], wgpu::BufferUsages::empty());
         let edge_ends = storage_buffer(device, "layout edge ends", &[[0u32; 2]], wgpu::BufferUsages::COPY_DST);
 
+        // Grid pyramid buffers (minimal when the exact kernel is used).
+        let mode = RepulsionMode::for_nodes(nodes.len() as u32);
+        let (level_sizes, level_offsets, level_cells) = pyramid(mode.grid_size());
+        let cells = (mode.grid_size() as u64).pow(3);
+        let zeroed = |label: &str, bytes: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let atomics = zeroed("layout grid atomics", 5 * cells * 4);
+        let index_data = zeroed("layout grid index", (cells + 1 + 2 * nodes.len() as u64) * 4);
+        let levels = zeroed("layout grid levels", level_cells * 16);
+
         let alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let params_stride = (size_of::<LayoutParams>() as u64).div_ceil(alignment) * alignment;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layout params"),
-            size: params_stride * (ITERATIONS_PER_FRAME as u64 + 1),
+            size: params_stride * PARAM_SLOTS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -227,10 +358,28 @@ impl GpuFlowLayout {
                     entry(2, dst),
                     entry(3, &offsets),
                     entry(4, &adj),
+                    entry(7, &bounds),
+                    entry(11, &index_data),
+                    entry(12, &levels),
                 ],
             })
         };
         let step_groups = [step_group(&state[0], &state[1]), step_group(&state[1], &state[0])];
+        let build_group = |current: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layout grid build"),
+                layout: &build_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding() },
+                    entry(5, current),
+                    entry(7, &bounds),
+                    entry(13, &atomics),
+                    entry(14, &index_data),
+                    entry(15, &levels),
+                ],
+            })
+        };
+        let build_groups = [build_group(&state[0]), build_group(&state[1])];
         let bounds_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("layout bounds"),
             layout: &bounds_layout,
@@ -239,6 +388,21 @@ impl GpuFlowLayout {
 
         Self {
             step_pipeline: pipeline(&step_layout, "step"),
+            grid: GridPipelines {
+                clear: pipeline(&build_layout, "grid_clear"),
+                bin: pipeline(&build_layout, "grid_bin"),
+                scan: pipeline(&build_layout, "grid_scan"),
+                scatter: pipeline(&build_layout, "grid_scatter"),
+                level0: pipeline(&build_layout, "grid_level0"),
+                coarsen: pipeline(&build_layout, "grid_coarsen"),
+                step: pipeline(&step_layout, "step_grid"),
+            },
+            mode,
+            level_sizes,
+            level_offsets,
+            build_groups,
+            physics: Physics::default(),
+            iterations_override: None,
             bounds_pipeline: pipeline(&bounds_layout, "bounds"),
             write_nodes_pipeline: pipeline(&out_layout, "write_nodes"),
             write_edges_pipeline: pipeline(&out_layout, "write_edges"),
@@ -258,6 +422,10 @@ impl GpuFlowLayout {
             staging: None,
             read_state: Arc::new(AtomicU8::new(READ_IDLE)),
         }
+    }
+
+    pub fn mode(&self) -> RepulsionMode {
+        self.mode
     }
 
     pub fn is_settled(&self) -> bool {
@@ -287,18 +455,23 @@ impl GpuFlowLayout {
         self.edge_count = ends.len() as u32;
     }
 
-    fn params(&self, temperature: f32) -> LayoutParams {
+    fn params(&self, temperature: f32, coarsen_level: u32) -> LayoutParams {
+        let mut level_offsets = [0u32; 8];
+        level_offsets[..self.level_offsets.len()].copy_from_slice(&self.level_offsets);
         LayoutParams {
             node_count: self.node_count,
             edge_count: self.edge_count,
             temperature,
             ideal: flow::IDEAL_DISTANCE,
-            layer_pull: flow::LAYER_PULL,
-            depth_pull: flow::DEPTH_PULL,
-            center_pull: flow::CENTER_PULL,
-            damping: flow::DAMPING,
+            layer_pull: self.physics.layer_pull,
+            depth_pull: self.physics.depth_pull,
+            center_pull: self.physics.center_pull,
+            damping: self.physics.damping,
             target_half_extent: flow::TARGET_HALF_EXTENT,
-            _pad: [0.0; 3],
+            grid_size: self.mode.grid_size(),
+            level_count: self.level_sizes.len() as u32,
+            coarsen_level,
+            level_offsets,
         }
     }
 
@@ -315,18 +488,27 @@ impl GpuFlowLayout {
         if self.node_count == 0 {
             return;
         }
-        let iterations = if self.is_settled() { 0 } else { iterations_for(self.node_count) };
-        let mut slots = vec![0u8; self.params_stride as usize * (ITERATIONS_PER_FRAME + 1)];
+        let iterations = if self.is_settled() {
+            0
+        } else {
+            self.iterations_override.unwrap_or_else(|| iterations_for(self.node_count))
+        };
+        debug_assert!(iterations.is_multiple_of(2) && iterations <= ITERATIONS_PER_FRAME);
+        let mut slots = vec![0u8; self.params_stride as usize * PARAM_SLOTS];
         let mut write_slot = |slot: usize, p: LayoutParams| {
             let at = slot * self.params_stride as usize;
             slots[at..at + size_of::<LayoutParams>()].copy_from_slice(bytemuck::bytes_of(&p));
         };
+        let out_slot = OUT_SLOT;
+        let start_temperature = self.temperature;
         for k in 0..iterations {
-            write_slot(k, self.params(self.temperature));
+            write_slot(k, self.params(self.temperature, 0));
             self.temperature *= flow::COOLING;
         }
-        let out_slot = ITERATIONS_PER_FRAME;
-        write_slot(out_slot, self.params(self.temperature));
+        for l in 1..self.level_sizes.len() {
+            write_slot(COARSEN_SLOT + l, self.params(start_temperature, l as u32));
+        }
+        write_slot(out_slot, self.params(self.temperature, 0));
         queue.write_buffer(&self.params, 0, &slots);
 
         let key = (nodes.generation(), edges.generation(), self.edge_ends_capacity);
@@ -359,8 +541,34 @@ impl GpuFlowLayout {
             label: Some("flow layout"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.step_pipeline);
+        let grid = matches!(self.mode, RepulsionMode::Grid { .. });
+        if grid && iterations > 0 {
+            // The grid cube comes from the bounds of the frame's starting state.
+            pass.set_pipeline(&self.bounds_pipeline);
+            pass.set_bind_group(0, &self.bounds_group, &[offset(out_slot)]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let cells = self.mode.grid_size().pow(3);
         for k in 0..iterations {
+            if grid {
+                let build = &self.build_groups[k % 2];
+                let mut run = |pipeline: &wgpu::ComputePipeline, slot: usize, threads: u32| {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, build, &[offset(slot)]);
+                    pass.dispatch_workgroups(groups(threads), 1, 1);
+                };
+                run(&self.grid.clear, out_slot, 5 * cells);
+                run(&self.grid.bin, out_slot, self.node_count);
+                run(&self.grid.scan, out_slot, 1);
+                run(&self.grid.scatter, out_slot, self.node_count);
+                run(&self.grid.level0, out_slot, cells);
+                for (l, size) in self.level_sizes.iter().enumerate().skip(1) {
+                    run(&self.grid.coarsen, COARSEN_SLOT + l, size.pow(3));
+                }
+                pass.set_pipeline(&self.grid.step);
+            } else {
+                pass.set_pipeline(&self.step_pipeline);
+            }
             pass.set_bind_group(0, &self.step_groups[k % 2], &[offset(k)]);
             pass.dispatch_workgroups(groups(self.node_count), 1, 1);
         }
@@ -446,13 +654,22 @@ mod tests {
     use crate::renderer::{LINE_SHADER, POINT_SHADER};
 
     #[test]
-    fn layout_shader_validates() {
+    fn layout_shader_validates_and_pyramid_is_consistent() {
+        assert_eq!(pyramid(64).0, [64, 32, 16, 8, 4]);
+        assert_eq!(pyramid(32), (vec![32, 16, 8, 4], vec![0, 32_768, 36_864, 37_376], 37_440));
+        assert_eq!(RepulsionMode::for_nodes(100), RepulsionMode::Exact);
+        assert_eq!(RepulsionMode::for_nodes(200_000), RepulsionMode::Grid { grid_size: 64 });
+        assert!((0..300_000).step_by(997).all(|n| iterations_for(n).is_multiple_of(2)));
+
         let module = naga::front::wgsl::parse_str(LAYOUT_SHADER).expect("WGSL parse error");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module)
             .expect("WGSL validation error");
         let entries: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(entries, ["step", "bounds", "write_nodes", "write_edges"]);
+        assert_eq!(
+            entries,
+            ["step", "bounds", "write_nodes", "write_edges", "grid_clear", "grid_bin", "grid_scan", "grid_scatter", "grid_level0", "grid_coarsen", "step_grid"]
+        );
     }
 
     fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -460,8 +677,9 @@ mod tests {
         desc.backends = wgpu::Backends::PRIMARY;
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        // Same storage-buffer limit the app requests (layout passes bind up to 7).
         let mut limits = wgpu::Limits::downlevel_defaults();
-        limits.max_storage_buffers_per_shader_stage = limits.max_storage_buffers_per_shader_stage.max(6);
+        limits.max_storage_buffers_per_shader_stage = adapter.limits().max_storage_buffers_per_shader_stage;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: limits.using_resolution(adapter.limits()),
             ..Default::default()

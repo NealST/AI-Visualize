@@ -1,9 +1,18 @@
 // VectorLens GPU graph layout (compute).
 //
 // Layered 3D force-directed layout:
-//   step        one simulation iteration, src -> dst (ping-pong buffers).
-//               Repulsion is all-pairs, tiled through workgroup memory
-//               (classic n-body), so it scales to tens of thousands of nodes.
+//   step        one simulation iteration, src -> dst (ping-pong buffers), with
+//               exact all-pairs repulsion tiled through workgroup memory
+//               (classic n-body). Used for small graphs.
+//   grid_* + step_grid
+//               the same iteration with Barnes-Hut-style approximate
+//               repulsion on a regular grid pyramid, O(n) per iteration:
+//               nodes are binned into a fine grid (counts + fixed-point
+//               centers of mass via atomics), counting-sorted into per-cell
+//               lists, and summarized level by level. Each node then sums
+//               the 27 neighboring fine cells exactly and, per level, the
+//               cells of its parent's neighborhood that are not its own
+//               neighbors (the FMM interaction list) as point masses.
 //               Attraction gathers over a CSR adjacency list (no atomics).
 //   bounds      single-workgroup reduction -> center + scale of the layout.
 //   write_nodes / write_edges
@@ -21,9 +30,13 @@ struct Params {
     center_pull: f32,
     damping: f32,
     target_half_extent: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // Fine grid resolution (cells per axis, power of two) and pyramid depth.
+    grid_size: u32,
+    level_count: u32,
+    // Level built by `grid_coarsen`.
+    coarsen_level: u32,
+    // Start of each pyramid level in `levels`.
+    level_offsets: array<vec4<u32>, 2>,
 };
 
 struct LayoutNode {
@@ -72,6 +85,15 @@ struct RenderEdge {
 @group(0) @binding(8) var<storage, read_write> render_nodes: array<RenderNode>;
 @group(0) @binding(9) var<storage, read> edge_ends: array<vec2<u32>>;
 @group(0) @binding(10) var<storage, read_write> render_edges: array<RenderEdge>;
+// grid (approximate repulsion). With C = grid_size^3 and n = node_count:
+//   atomics:    counts [0, C) | scatter cursors [C, 2C) | fixed-point position sums [2C, 5C)
+//   index_data: cell starts [0, C] | node ids sorted by cell [C+1, C+1+n) | node cells [C+1+n, C+1+2n)
+//   levels:     per pyramid cell (center of mass, count)
+@group(0) @binding(11) var<storage, read> index_data: array<u32>;
+@group(0) @binding(12) var<storage, read> levels: array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read_write> atomics: array<atomic<u32>>;
+@group(0) @binding(14) var<storage, read_write> index_rw: array<u32>;
+@group(0) @binding(15) var<storage, read_write> levels_rw: array<vec4<f32>>;
 
 const TILE: u32 = 256u;
 var<workgroup> tile: array<vec3<f32>, 256>;
@@ -100,8 +122,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
             let count = min(TILE, n - t * TILE);
             for (var k = 0u; k < count; k = k + 1u) {
                 if (t * TILE + k != i) {
-                    let d = p - tile[k];
-                    force = force + d * (k2 / max(dot(d, d), 0.25));
+                    force = force + repulse(p - tile[k], k2);
                 }
             }
         }
@@ -110,7 +131,16 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     if (!in_range) {
         return;
     }
+    integrate(i, p, force);
+}
 
+fn repulse(d: vec3<f32>, k2: f32) -> vec3<f32> {
+    return d * (k2 / max(dot(d, d), 0.25));
+}
+
+/// Springs, layer / centering pulls and the damped, temperature-capped move.
+fn integrate(i: u32, p: vec3<f32>, repulsion: vec3<f32>) {
+    var force = repulsion;
     // Springs along (weighted) transitions.
     for (var e = adj_offsets[i]; e < adj_offsets[i + 1u]; e = e + 1u) {
         let a = adj[e];
@@ -126,7 +156,6 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         -p.z * params.depth_pull,
     );
 
-    // Damped, temperature-capped displacement.
     var v = node.vel * params.damping + force * 0.02;
     let speed = length(v);
     if (speed > params.temperature) {
@@ -160,9 +189,12 @@ fn bounds(@builtin(local_invocation_id) lid: vec3<u32>) {
     if (lid.x == 0u) {
         let center = (lo[0] + hi[0]) * 0.5;
         let half = (hi[0] - lo[0]) * 0.5;
-        let scale = params.target_half_extent / max(max(max(half.x, half.y), half.z), 1.0e-3);
+        let half_max = max(max(half.x, half.y), half.z);
+        let scale = params.target_half_extent / max(half_max, 1.0e-3);
         bounds_out[0] = vec4<f32>(center, scale);
-        bounds_out[1] = vec4<f32>(0.0);
+        // Grid cube for approximate repulsion (margin: nodes move during a frame).
+        let grid_half = half_max * 1.1 + 1.0;
+        bounds_out[1] = vec4<f32>(center - vec3<f32>(grid_half), 2.0 * grid_half);
     }
 }
 
@@ -186,4 +218,257 @@ fn write_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
         render_edges[gid.x].start = render_position(ends.y);
         render_edges[gid.x].end = render_position(ends.x);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Approximate repulsion: grid pyramid
+// ---------------------------------------------------------------------------
+
+/// Fixed-point scale for atomic position sums (positions normalized to the grid cube).
+const FIXED: f32 = 16384.0;
+/// Neighboring cells with more nodes than this are summarized as point masses.
+const NEAR_EXACT_CAP: u32 = 128u;
+
+fn cell_total() -> u32 {
+    let g = params.grid_size;
+    return g * g * g;
+}
+
+fn level_offset(l: u32) -> u32 {
+    return params.level_offsets[l / 4u][l % 4u];
+}
+
+fn grid_cell(p: vec3<f32>) -> vec3<i32> {
+    let g = bounds_in[1];
+    let size = f32(params.grid_size);
+    let rel = (p - g.xyz) / g.w * size;
+    return vec3<i32>(clamp(floor(rel), vec3<f32>(0.0), vec3<f32>(size - 1.0)));
+}
+
+fn cell_index(c: vec3<i32>, size: i32) -> u32 {
+    return u32((c.z * size + c.y) * size + c.x);
+}
+
+fn inside(c: vec3<i32>, size: i32) -> bool {
+    return all(c >= vec3<i32>(0)) && all(c < vec3<i32>(size));
+}
+
+fn chebyshev(a: vec3<i32>, b: vec3<i32>) -> i32 {
+    let d = abs(a - b);
+    return max(d.x, max(d.y, d.z));
+}
+
+@compute @workgroup_size(256)
+fn grid_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < 5u * cell_total()) {
+        atomicStore(&atomics[gid.x], 0u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn grid_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.node_count) {
+        return;
+    }
+    let total = cell_total();
+    let p = state[i].pos;
+    let c = cell_index(grid_cell(p), i32(params.grid_size));
+    index_rw[total + 1u + params.node_count + i] = c;
+    atomicAdd(&atomics[c], 1u);
+    let g = bounds_in[1];
+    let q = vec3<u32>(clamp((p - g.xyz) / g.w, vec3<f32>(0.0), vec3<f32>(1.0)) * FIXED);
+    let base = 2u * total + 3u * c;
+    atomicAdd(&atomics[base], q.x);
+    atomicAdd(&atomics[base + 1u], q.y);
+    atomicAdd(&atomics[base + 2u], q.z);
+}
+
+var<workgroup> partial: array<u32, 256>;
+
+/// Exclusive prefix sum of cell counts (single workgroup): cell starts + scatter cursors.
+@compute @workgroup_size(256)
+fn grid_scan(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = cell_total();
+    let chunk = (total + TILE - 1u) / TILE;
+    let begin = min(lid.x * chunk, total);
+    let end = min(begin + chunk, total);
+    var sum = 0u;
+    for (var c = begin; c < end; c = c + 1u) {
+        sum = sum + atomicLoad(&atomics[c]);
+    }
+    partial[lid.x] = sum;
+    workgroupBarrier();
+    // Hillis-Steele inclusive scan over the 256 chunk sums.
+    for (var offset = 1u; offset < TILE; offset = offset * 2u) {
+        var v = 0u;
+        if (lid.x >= offset) {
+            v = partial[lid.x - offset];
+        }
+        workgroupBarrier();
+        partial[lid.x] = partial[lid.x] + v;
+        workgroupBarrier();
+    }
+    var running = partial[lid.x] - sum;
+    for (var c = begin; c < end; c = c + 1u) {
+        index_rw[c] = running;
+        atomicStore(&atomics[total + c], running);
+        running = running + atomicLoad(&atomics[c]);
+    }
+    if (lid.x == TILE - 1u) {
+        index_rw[total] = partial[TILE - 1u];
+    }
+}
+
+@compute @workgroup_size(256)
+fn grid_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.node_count) {
+        return;
+    }
+    let total = cell_total();
+    let c = index_rw[total + 1u + params.node_count + i];
+    let slot = atomicAdd(&atomics[total + c], 1u);
+    index_rw[total + 1u + slot] = i;
+}
+
+/// Fine level: center of mass + count per cell.
+@compute @workgroup_size(256)
+fn grid_level0(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = cell_total();
+    let c = gid.x;
+    if (c >= total) {
+        return;
+    }
+    let count = atomicLoad(&atomics[c]);
+    var com = vec3<f32>(0.0);
+    if (count > 0u) {
+        let base = 2u * total + 3u * c;
+        let sum = vec3<f32>(f32(atomicLoad(&atomics[base])), f32(atomicLoad(&atomics[base + 1u])), f32(atomicLoad(&atomics[base + 2u])));
+        let g = bounds_in[1];
+        com = g.xyz + sum / (f32(count) * FIXED) * g.w;
+    }
+    levels_rw[c] = vec4<f32>(com, f32(count));
+}
+
+/// Coarser level `coarsen_level` from its 8 children per cell.
+@compute @workgroup_size(256)
+fn grid_coarsen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let l = params.coarsen_level;
+    let size = params.grid_size >> l;
+    if (gid.x >= size * size * size) {
+        return;
+    }
+    let c = vec3<i32>(vec3<u32>(gid.x % size, (gid.x / size) % size, gid.x / (size * size)));
+    let child_size = i32(size * 2u);
+    let child_offset = level_offset(l - 1u);
+    var mass = 0.0;
+    var weighted = vec3<f32>(0.0);
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let child = c * 2 + vec3<i32>(vec3<u32>(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u));
+        let m = levels_rw[child_offset + cell_index(child, child_size)];
+        mass = mass + m.w;
+        weighted = weighted + m.xyz * m.w;
+    }
+    var com = vec3<f32>(0.0);
+    if (mass > 0.0) {
+        com = weighted / mass;
+    }
+    levels_rw[level_offset(l) + gid.x] = vec4<f32>(com, mass);
+}
+
+fn cell_mass(offset: u32, c: vec3<i32>, size: i32, p: vec3<f32>, k2: f32) -> vec3<f32> {
+    let m = levels[offset + cell_index(c, size)];
+    if (m.w > 0.0) {
+        return repulse(p - m.xyz, k2) * m.w;
+    }
+    return vec3<f32>(0.0);
+}
+
+/// One iteration with grid-pyramid repulsion (see the header).
+@compute @workgroup_size(256)
+fn step_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.node_count) {
+        return;
+    }
+    let total = cell_total();
+    let fine = i32(params.grid_size);
+    let p = src[i].pos;
+    let k2 = params.ideal * params.ideal;
+    var force = vec3<f32>(0.0);
+    let c0 = grid_cell(p);
+
+    // Near field: the 27 neighboring fine cells, node by node (or as a point
+    // mass when crowded; the own cell's mass then excludes this node).
+    for (var dz = -1; dz <= 1; dz = dz + 1) {
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let c = c0 + vec3<i32>(dx, dy, dz);
+                if (!inside(c, fine)) {
+                    continue;
+                }
+                let idx = cell_index(c, fine);
+                let begin = index_data[idx];
+                let end = index_data[idx + 1u];
+                if (end - begin <= NEAR_EXACT_CAP) {
+                    for (var s = begin; s < end; s = s + 1u) {
+                        let j = index_data[total + 1u + s];
+                        if (j != i) {
+                            force = force + repulse(p - src[j].pos, k2);
+                        }
+                    }
+                } else {
+                    let m = levels[idx];
+                    var mass = m.w;
+                    var com = m.xyz;
+                    if (all(c == c0)) {
+                        com = (com * mass - p) / max(mass - 1.0, 1.0);
+                        mass = mass - 1.0;
+                    }
+                    force = force + repulse(p - com, k2) * mass;
+                }
+            }
+        }
+    }
+
+    // Far field, level by level (interaction lists).
+    var c = c0;
+    for (var l = 0u; l < params.level_count; l = l + 1u) {
+        let size = fine >> l;
+        let offset = level_offset(l);
+        if (l + 1u < params.level_count) {
+            let parent = c / 2;
+            for (var pz = -1; pz <= 1; pz = pz + 1) {
+                for (var py = -1; py <= 1; py = py + 1) {
+                    for (var px = -1; px <= 1; px = px + 1) {
+                        let q = parent + vec3<i32>(px, py, pz);
+                        if (!inside(q, size / 2)) {
+                            continue;
+                        }
+                        for (var k = 0u; k < 8u; k = k + 1u) {
+                            let cc = q * 2 + vec3<i32>(vec3<u32>(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u));
+                            if (chebyshev(cc, c) > 1) {
+                                force = force + cell_mass(offset, cc, size, p, k2);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Coarsest level: every remaining non-adjacent cell.
+            for (var z = 0; z < size; z = z + 1) {
+                for (var y = 0; y < size; y = y + 1) {
+                    for (var x = 0; x < size; x = x + 1) {
+                        let cc = vec3<i32>(x, y, z);
+                        if (chebyshev(cc, c) > 1) {
+                            force = force + cell_mass(offset, cc, size, p, k2);
+                        }
+                    }
+                }
+            }
+        }
+        c = c / 2;
+    }
+    integrate(i, p, force);
 }
