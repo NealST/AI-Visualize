@@ -208,8 +208,6 @@ pub struct UiStats {
     pub adapter_name: String,
     /// "Synthetic (8 clusters)" or the loaded file name.
     pub dataset_label: String,
-    /// Agent traces are loaded (enables the view switch).
-    pub agent_loaded: bool,
 }
 
 /// Commands emitted by the UI for the app to execute after the egui pass.
@@ -225,24 +223,20 @@ pub fn draw(ctx: &egui::Context, state: &mut UiState, stats: &UiStats) -> UiActi
 
     egui::Window::new("VectorLens")
         .anchor(Align2::LEFT_TOP, [14.0, 14.0])
-        .resizable(false)
+        .auto_sized()
         .collapsible(true)
         .title_bar(true)
         .frame(panel_frame())
-        .vscroll(true)
-        .max_height(max_panel_height(ctx))
-        .default_width(280.0)
         .show(ctx, |ui| {
+            panel_body(ui, "main-panel", 280.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            if stats.agent_loaded {
-                ui.horizontal(|ui| {
-                    ui.label("View");
-                    ui.selectable_value(&mut state.view, ViewMode::VectorSpace, "Vector space");
-                    ui.selectable_value(&mut state.view, ViewMode::AgentFlow, "Agent flow");
-                });
-                ui.separator();
-            }
+            ui.horizontal(|ui| {
+                ui.label("View");
+                ui.selectable_value(&mut state.view, ViewMode::VectorSpace, "Vector space");
+                ui.selectable_value(&mut state.view, ViewMode::AgentFlow, "Agent flow");
+            });
+            ui.separator();
 
             // ---- Live stats ------------------------------------------------
             ui.horizontal(|ui| {
@@ -334,6 +328,7 @@ pub fn draw(ctx: &egui::Context, state: &mut UiState, stats: &UiStats) -> UiActi
                         }
                     });
                 });
+            })
         });
 
     actions
@@ -350,6 +345,22 @@ fn panel_frame() -> Frame {
 /// Panels scroll instead of running off small screens.
 fn max_panel_height(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().height() - 90.0).max(160.0)
+}
+
+/// Panel content: a fixed width (so text wraps inside auto-sized windows) in
+/// a vertical scroll area that shrinks to fit and caps at the screen height.
+/// Panels are auto-sized windows because a non-resizable egui window keeps
+/// the largest size it ever had.
+fn panel_body<R>(ui: &mut egui::Ui, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let max_height = max_panel_height(ui.ctx());
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(max_height)
+        .show(ui, |ui| {
+            ui.set_width(width);
+            add(ui)
+        })
+        .inner
 }
 
 fn status_color(status: QueryStatus) -> Color32 {
@@ -377,13 +388,11 @@ pub fn draw_rag(ctx: &egui::Context, state: &mut RagUi, view: Option<RagView<'_>
     let mut actions = RagActions::default();
     egui::Window::new("RAG Retrieval")
         .anchor(Align2::RIGHT_TOP, [-14.0, 14.0])
-        .resizable(false)
+        .auto_sized()
         .collapsible(true)
         .frame(panel_frame())
-        .vscroll(true)
-        .max_height(max_panel_height(ctx))
-        .default_width(340.0)
         .show(ctx, |ui| {
+            panel_body(ui, "rag-panel", 340.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let Some(view) = view else {
                 ui.label(RichText::new("Drop a retrieval log (.json / .jsonl) onto the canvas").small());
@@ -576,6 +585,7 @@ pub fn draw_rag(ctx: &egui::Context, state: &mut RagUi, view: Option<RagView<'_>
                     ui.label(RichText::new(truncate(answer, MAX_TEXT_CHARS)).small());
                 });
             }
+            })
         });
     actions
 }
@@ -646,13 +656,11 @@ pub fn draw_agent(ctx: &egui::Context, state: &mut AgentUi, view: Option<AgentVi
     let mut actions = AgentActions::default();
     egui::Window::new("Agent Traces")
         .anchor(Align2::RIGHT_TOP, [-14.0, 14.0])
-        .resizable(false)
+        .auto_sized()
         .collapsible(true)
         .frame(panel_frame())
-        .vscroll(true)
-        .max_height(max_panel_height(ctx))
-        .default_width(350.0)
         .show(ctx, |ui| {
+            panel_body(ui, "agent-panel", 350.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let Some(view) = view else {
                 ui.label(RichText::new("Drop agent traces (.jsonl spans or OpenTelemetry OTLP .json)").small());
@@ -821,6 +829,7 @@ pub fn draw_agent(ctx: &egui::Context, state: &mut AgentUi, view: Option<AgentVi
                     actions.clear = true;
                 }
             });
+            })
         });
     actions
 }

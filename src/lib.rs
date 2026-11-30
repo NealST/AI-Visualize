@@ -369,7 +369,6 @@ impl Engine {
         });
         self.ui.agent = ui::AgentUi::default();
         self.ui.view = ViewMode::AgentFlow;
-        self.stats.agent_loaded = true;
         self.agent_uploaded = None;
         self.camera.reset_front();
         self.last_view = ViewMode::AgentFlow;
@@ -386,8 +385,6 @@ impl Engine {
 
     fn clear_agent(&mut self) {
         self.agent = None;
-        self.stats.agent_loaded = false;
-        self.ui.view = ViewMode::VectorSpace;
         self.agent_uploaded = None;
         self.camera.reset();
     }

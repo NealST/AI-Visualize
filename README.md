@@ -1,6 +1,6 @@
 # VectorLens
 
-High-performance AI data visualization engine in Rust: renders 100k–500k RAG embedding points / Agent-trace nodes at 60 fps, natively on macOS (Metal) and in the browser (WebGPU, with WebGL2 fallback).
+High-performance AI data visualization engine in Rust: renders 100k–500k RAG embedding points / Agent-trace nodes at 60 fps, natively on macOS (Metal) and in the browser (WebGPU; there is no WebGL fallback, since rendering reads instances from storage buffers and the graph layout uses compute shaders).
 
 Stack: `wgpu` 30 · `winit` 0.30 (`ApplicationHandler`) · `egui` 0.37 · `glam` · `bytemuck`. Requires Rust ≥ 1.95.
 
@@ -14,7 +14,7 @@ cargo run --release
 RUST_LOG=info,vector_lens=debug cargo run --release
 ```
 
-### Web (WebGPU / WebGL2)
+### Web (WebGPU)
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -24,7 +24,7 @@ python3 -m http.server 8080        # any static server works
 # open http://localhost:8080/index.html
 ```
 
-WebGPU is used when the browser supports it; otherwise the engine falls back to WebGL2 and feeds nodes as instance attributes instead of a storage buffer.
+Requires a browser with WebGPU (recent Chrome / Edge / Safari / Firefox); otherwise the page shows an explanatory message.
 
 Dropped Parquet files are parsed in a Web Worker (`worker.js`, same wasm package) with on-demand range reads: the File is read slice by slice (`Blob.slice` + `FileReaderSync`), so only the footer and the needed columns are loaded. A 2 GB file with 512-d embeddings costs ~21 MB of I/O, and rendering never stalls. Remote files work the same way via HTTP `Range` requests:
 
@@ -98,9 +98,11 @@ cargo run --release --example gen_rag_demo -- ./demo   # demo/rag_chunks.parquet
 
 An agent trajectory is one run of an agent: a tree of steps (LLM calls, tool calls, retrievals, sub-agent hand-offs, memory, human approval) with timing, tokens, cost and errors. Drop a trace file and VectorLens switches to the **Agent flow** view (toggle views in the left panel):
 
-- **Behavior-flow graph** of *all* runs: nodes are step types (`tool:web_search`, `llm:gpt-4o`, ...) plus START / END ok / END failed, edges are "followed by" transitions (width = frequency, red = occurring in failed runs). Nodes pulse when they are loop- or failure-hotspots. Layered force layout: the flow reads left to right.
+- **Behavior-flow graph** of *all* runs: nodes are step types (`tool:web_search`, `llm:gpt-4o`, ...) plus START / END ok / END failed, edges are "followed by" transitions (width = frequency, red = occurring in failed runs). Nodes pulse when they are loop- or failure-hotspots. The layered force layout runs on the GPU (see below); the flow reads left to right.
 - **Automatic detection** per run: loops (identical repeated calls, or 2-3 step cycles with identical tool arguments), cost / latency outliers vs. peers of the same step kind, and error chains (root-cause step and where the error propagated).
 - **Drill-down**: click a node for its stats and top transitions (the run list filters to runs through it); pick a run (list, or Left / Right arrows) to highlight its path and open its timeline: a waterfall of its spans with findings outlined, hover for inputs / outputs / errors, click a span to focus its step. Esc unfocuses / closes.
+
+GPU layout (`src/agent/gpu_layout.rs`, `src/agent/layout.wgsl`): node state stays in GPU storage buffers (ping-pong), repulsion is exact all-pairs tiled through workgroup memory, springs read a CSR adjacency list, and a reduction + write-out pass puts normalized positions directly into the render instance buffers, so there is no per-frame CPU round trip. Labels and picking use an async readback every ~150 ms. Measured on an Apple M5: ~0.3 ms per iteration at 2k nodes and ~2 ms at 10k nodes (iterations per frame adapt to graph size); beyond ~20k nodes the O(n^2) repulsion would need Barnes-Hut / grid approximation.
 
 Formats (auto-detected, `.json` or `.jsonl`):
 
@@ -153,5 +155,5 @@ cargo run --release --example gen_agent_demo -- ./demo   # agent_traces.jsonl + 
 
 ```bash
 cargo test     # includes naga validation of both shader variants + Parquet mapping
-cargo test --release -- --ignored --nocapture   # 1M-row Parquet parse benchmark
+cargo test --release -- --ignored --nocapture   # 1M-row Parquet parse + GPU layout benchmarks
 ```
