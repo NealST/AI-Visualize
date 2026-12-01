@@ -102,7 +102,12 @@ An agent trajectory is one run of an agent: a tree of steps (LLM calls, tool cal
 - **Automatic detection** per run: loops (identical repeated calls, or 2-3 step cycles with identical tool arguments), cost / latency outliers vs. peers of the same step kind, and error chains (root-cause step and where the error propagated).
 - **Drill-down**: click a node for its stats and top transitions (the run list filters to runs through it); pick a run (list, or Left / Right arrows) to highlight its path and open its timeline: a waterfall of its spans with findings outlined, hover for inputs / outputs / errors, click a span to focus its step. Esc unfocuses / closes.
 
-GPU layout (`src/agent/gpu_layout.rs`, `src/agent/layout.wgsl`): node state stays in GPU storage buffers (ping-pong), repulsion is exact all-pairs tiled through workgroup memory, springs read a CSR adjacency list, and a reduction + write-out pass puts normalized positions directly into the render instance buffers, so there is no per-frame CPU round trip. Labels and picking use an async readback every ~150 ms. Measured on an Apple M5: ~0.3 ms per iteration at 2k nodes and ~2 ms at 10k nodes (iterations per frame adapt to graph size); beyond ~20k nodes the O(n^2) repulsion would need Barnes-Hut / grid approximation.
+GPU layout (`src/agent/gpu_layout.rs`, `src/agent/layout.wgsl`): node state stays in GPU storage buffers (ping-pong), springs read a CSR adjacency list, and a reduction + write-out pass puts normalized positions directly into the render instance buffers, so there is no per-frame CPU round trip (labels and picking use an async readback every ~150 ms). Repulsion is chosen by graph size:
+
+- up to 4,096 nodes: exact all-pairs, tiled through workgroup memory;
+- above: Barnes-Hut on a regular grid pyramid (32^3 / 64^3 / 128^3 fine grid by size). Nodes are binned with atomics (counts + fixed-point centers of mass), counting-sorted per cell via a parallel prefix scan, and summarized level by level; each node sums its 27 neighboring cells exactly and every other cell of the FMM interaction list as a point mass. Against the exact kernel the force error is ~1% (p50) and below 3% (p99).
+
+Per iteration on an Apple M5: 5k nodes 0.4 ms, 20k 1.3 ms, 50k 3.5 ms, 100k 8 ms, 200k 24 ms (exact all-pairs would be 39 ms at 50k). Iterations per frame adapt to size (8 down to 1), so large graphs keep the UI responsive and settle over more frames.
 
 Formats (auto-detected, `.json` or `.jsonl`):
 

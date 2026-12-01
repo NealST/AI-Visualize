@@ -5,10 +5,9 @@
 //! above that, which costs O(n) per iteration instead of O(n^2).
 //!
 //! Node state lives in two storage buffers used ping-pong (one simulation
-//! iteration reads A and writes B, the next reads B and writes A). An even
-//! number of iterations runs per frame, so the current state is always in A
-//! when the `bounds` and `write_*` passes copy normalized positions into the
-//! render instance buffers. Per-iteration parameters (the cooling
+//! iteration reads the current buffer and writes the other); the `bounds` and
+//! `write_*` passes then copy normalized positions from whichever buffer is
+//! current into the render instance buffers. Per-iteration parameters (the cooling
 //! temperature) come from one uniform buffer through dynamic offsets.
 //!
 //! The CPU only needs positions for labels and picking; it gets them through
@@ -26,15 +25,16 @@ use crate::renderer::{LineRenderer, PointRenderer};
 
 pub const LAYOUT_SHADER: &str = include_str!("layout.wgsl");
 const WORKGROUP: u32 = 256;
-/// Max simulation iterations per frame while unsettled. Must be even (ping-pong ends in A).
+/// Max simulation iterations per frame while unsettled.
 pub const ITERATIONS_PER_FRAME: usize = 8;
-const _: () = assert!(ITERATIONS_PER_FRAME.is_multiple_of(2));
 /// Above this many nodes repulsion uses the grid pyramid instead of exact all-pairs.
 pub const EXACT_LIMIT: u32 = 4_096;
 /// Max pyramid levels (fine grid 64 -> 32 -> 16 -> 8 -> 4).
 const MAX_LEVELS: usize = 8;
 /// Coarsest pyramid level resolution.
 const TOP_GRID: u32 = 4;
+/// Cells per prefix-scan block (`SCAN_BLOCK` in layout.wgsl).
+const SCAN_BLOCK: u32 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepulsionMode {
@@ -45,12 +45,17 @@ pub enum RepulsionMode {
 }
 
 impl RepulsionMode {
+    /// Fastest accurate choice per size (see `bench_gpu_layout`): finer grids
+    /// for bigger graphs keep near-field cells small.
     pub fn for_nodes(n: u32) -> Self {
-        match n {
-            0..=EXACT_LIMIT => Self::Exact,
-            // Finer grid for big graphs keeps near-field cells small.
-            ..=30_000 => Self::Grid { grid_size: 32 },
-            _ => Self::Grid { grid_size: 64 },
+        if n <= EXACT_LIMIT {
+            Self::Exact
+        } else if n <= 12_000 {
+            Self::Grid { grid_size: 32 }
+        } else if n <= 60_000 {
+            Self::Grid { grid_size: 64 }
+        } else {
+            Self::Grid { grid_size: 128 }
         }
     }
 
@@ -62,15 +67,18 @@ impl RepulsionMode {
     }
 }
 
-/// Iterations per frame (always even), chosen so one frame's layout work
-/// stays around 4 ms on an Apple M5 (see `bench_gpu_layout`); bigger graphs
-/// simply settle over more frames.
+/// Iterations per frame, chosen so one frame's layout work stays within
+/// ~4-8 ms on an Apple M5 (see `bench_gpu_layout`) up to 60k nodes; bigger
+/// graphs run one iteration per frame and simply settle over more frames.
 pub fn iterations_for(n: u32) -> usize {
-    match n {
-        0..=3_000 => ITERATIONS_PER_FRAME,
-        3_001..=EXACT_LIMIT => 4,
-        ..=40_000 => 4,
-        _ => 2,
+    if n <= 3_000 {
+        ITERATIONS_PER_FRAME
+    } else if n <= 30_000 {
+        4
+    } else if n <= 60_000 {
+        2
+    } else {
+        1
     }
 }
 
@@ -207,7 +215,9 @@ fn storage_buffer<T: Pod>(device: &wgpu::Device, label: &str, data: &[T], extra:
 struct GridPipelines {
     clear: wgpu::ComputePipeline,
     bin: wgpu::ComputePipeline,
-    scan: wgpu::ComputePipeline,
+    scan_blocks: wgpu::ComputePipeline,
+    scan_totals: wgpu::ComputePipeline,
+    scan_apply: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     level0: wgpu::ComputePipeline,
     coarsen: wgpu::ComputePipeline,
@@ -229,8 +239,10 @@ pub struct GpuFlowLayout {
     write_nodes_pipeline: wgpu::ComputePipeline,
     write_edges_pipeline: wgpu::ComputePipeline,
     out_layout: wgpu::BindGroupLayout,
-    /// Ping-pong simulation state; the current state is in `state[0]` between frames.
+    /// Ping-pong simulation state.
     state: [wgpu::Buffer; 2],
+    /// Index of the buffer holding the current state.
+    current: usize,
     params: wgpu::Buffer,
     params_stride: u64,
     bounds: wgpu::Buffer,
@@ -238,9 +250,10 @@ pub struct GpuFlowLayout {
     edge_ends_capacity: usize,
     edge_count: u32,
     step_groups: [wgpu::BindGroup; 2],
-    bounds_group: wgpu::BindGroup,
+    /// Bounds pass reading state A / state B.
+    bounds_groups: [wgpu::BindGroup; 2],
     /// Write-out bind group + the render-buffer generations it was built for.
-    out_group: Option<(wgpu::BindGroup, (u64, u64, usize))>,
+    out_groups: Option<([wgpu::BindGroup; 2], (u64, u64, usize))>,
     node_count: u32,
     temperature: f32,
     staging: Option<wgpu::Buffer>,
@@ -249,6 +262,10 @@ pub struct GpuFlowLayout {
 
 impl GpuFlowLayout {
     pub fn new(device: &wgpu::Device, graph: &FlowGraph) -> Self {
+        Self::with_mode(device, graph, RepulsionMode::for_nodes(graph.nodes.len() as u32))
+    }
+
+    pub fn with_mode(device: &wgpu::Device, graph: &FlowGraph, mode: RepulsionMode) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("flow layout"),
             source: wgpu::ShaderSource::Wgsl(LAYOUT_SHADER.into()),
@@ -310,7 +327,7 @@ impl GpuFlowLayout {
 
         let state = [
             storage_buffer(device, "layout state A", &nodes, wgpu::BufferUsages::COPY_SRC),
-            storage_buffer(device, "layout state B", &nodes, wgpu::BufferUsages::empty()),
+            storage_buffer(device, "layout state B", &nodes, wgpu::BufferUsages::COPY_SRC),
         ];
         let offsets = storage_buffer(device, "layout adjacency offsets", &offsets, wgpu::BufferUsages::empty());
         let adj = storage_buffer(device, "layout adjacency", &adj, wgpu::BufferUsages::empty());
@@ -318,7 +335,6 @@ impl GpuFlowLayout {
         let edge_ends = storage_buffer(device, "layout edge ends", &[[0u32; 2]], wgpu::BufferUsages::COPY_DST);
 
         // Grid pyramid buffers (minimal when the exact kernel is used).
-        let mode = RepulsionMode::for_nodes(nodes.len() as u32);
         let (level_sizes, level_offsets, level_cells) = pyramid(mode.grid_size());
         let cells = (mode.grid_size() as u64).pow(3);
         let zeroed = |label: &str, bytes: u64| {
@@ -329,7 +345,7 @@ impl GpuFlowLayout {
                 mapped_at_creation: false,
             })
         };
-        let atomics = zeroed("layout grid atomics", 5 * cells * 4);
+        let atomics = zeroed("layout grid atomics", (5 * cells + cells.div_ceil(SCAN_BLOCK as u64)) * 4);
         let index_data = zeroed("layout grid index", (cells + 1 + 2 * nodes.len() as u64) * 4);
         let levels = zeroed("layout grid levels", level_cells * 16);
 
@@ -380,18 +396,23 @@ impl GpuFlowLayout {
             })
         };
         let build_groups = [build_group(&state[0]), build_group(&state[1])];
-        let bounds_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("layout bounds"),
-            layout: &bounds_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_binding() }, entry(5, &state[0]), entry(6, &bounds)],
-        });
+        let bounds_group = |current: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layout bounds"),
+                layout: &bounds_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_binding() }, entry(5, current), entry(6, &bounds)],
+            })
+        };
+        let bounds_groups = [bounds_group(&state[0]), bounds_group(&state[1])];
 
         Self {
             step_pipeline: pipeline(&step_layout, "step"),
             grid: GridPipelines {
                 clear: pipeline(&build_layout, "grid_clear"),
                 bin: pipeline(&build_layout, "grid_bin"),
-                scan: pipeline(&build_layout, "grid_scan"),
+                scan_blocks: pipeline(&build_layout, "grid_scan_blocks"),
+                scan_totals: pipeline(&build_layout, "grid_scan_totals"),
+                scan_apply: pipeline(&build_layout, "grid_scan_apply"),
                 scatter: pipeline(&build_layout, "grid_scatter"),
                 level0: pipeline(&build_layout, "grid_level0"),
                 coarsen: pipeline(&build_layout, "grid_coarsen"),
@@ -415,8 +436,9 @@ impl GpuFlowLayout {
             edge_ends_capacity: 1,
             edge_count: 0,
             step_groups,
-            bounds_group,
-            out_group: None,
+            bounds_groups,
+            out_groups: None,
+            current: 0,
             node_count: nodes.len() as u32,
             temperature: flow::START_TEMPERATURE,
             staging: None,
@@ -447,7 +469,7 @@ impl GpuFlowLayout {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.out_group = None;
+            self.out_groups = None;
         }
         if !ends.is_empty() {
             queue.write_buffer(&self.edge_ends, 0, bytemuck::cast_slice(ends));
@@ -493,7 +515,7 @@ impl GpuFlowLayout {
         } else {
             self.iterations_override.unwrap_or_else(|| iterations_for(self.node_count))
         };
-        debug_assert!(iterations.is_multiple_of(2) && iterations <= ITERATIONS_PER_FRAME);
+        debug_assert!(iterations <= ITERATIONS_PER_FRAME);
         let mut slots = vec![0u8; self.params_stride as usize * PARAM_SLOTS];
         let mut write_slot = |slot: usize, p: LayoutParams| {
             let at = slot * self.params_stride as usize;
@@ -512,27 +534,29 @@ impl GpuFlowLayout {
         queue.write_buffer(&self.params, 0, &slots);
 
         let key = (nodes.generation(), edges.generation(), self.edge_ends_capacity);
-        if self.out_group.as_ref().is_none_or(|(_, k)| *k != key) {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("layout write"),
-                layout: &self.out_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.params,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(size_of::<LayoutParams>() as u64),
-                        }),
-                    },
-                    entry(5, &self.state[0]),
-                    entry(7, &self.bounds),
-                    entry(8, nodes.buffer()),
-                    entry(9, &self.edge_ends),
-                    entry(10, edges.buffer()),
-                ],
-            });
-            self.out_group = Some((group, key));
+        if self.out_groups.as_ref().is_none_or(|(_, k)| *k != key) {
+            let group = |current: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("layout write"),
+                    layout: &self.out_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.params,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(size_of::<LayoutParams>() as u64),
+                            }),
+                        },
+                        entry(5, current),
+                        entry(7, &self.bounds),
+                        entry(8, nodes.buffer()),
+                        entry(9, &self.edge_ends),
+                        entry(10, edges.buffer()),
+                    ],
+                })
+            };
+            self.out_groups = Some(([group(&self.state[0]), group(&self.state[1])], key));
         }
 
         let groups = |count: u32| count.div_ceil(WORKGROUP);
@@ -545,13 +569,13 @@ impl GpuFlowLayout {
         if grid && iterations > 0 {
             // The grid cube comes from the bounds of the frame's starting state.
             pass.set_pipeline(&self.bounds_pipeline);
-            pass.set_bind_group(0, &self.bounds_group, &[offset(out_slot)]);
+            pass.set_bind_group(0, &self.bounds_groups[self.current], &[offset(out_slot)]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         let cells = self.mode.grid_size().pow(3);
         for k in 0..iterations {
             if grid {
-                let build = &self.build_groups[k % 2];
+                let build = &self.build_groups[self.current];
                 let mut run = |pipeline: &wgpu::ComputePipeline, slot: usize, threads: u32| {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, build, &[offset(slot)]);
@@ -559,7 +583,9 @@ impl GpuFlowLayout {
                 };
                 run(&self.grid.clear, out_slot, 5 * cells);
                 run(&self.grid.bin, out_slot, self.node_count);
-                run(&self.grid.scan, out_slot, 1);
+                run(&self.grid.scan_blocks, out_slot, cells.div_ceil(SCAN_BLOCK) * WORKGROUP);
+                run(&self.grid.scan_totals, out_slot, 1);
+                run(&self.grid.scan_apply, out_slot, cells);
                 run(&self.grid.scatter, out_slot, self.node_count);
                 run(&self.grid.level0, out_slot, cells);
                 for (l, size) in self.level_sizes.iter().enumerate().skip(1) {
@@ -569,13 +595,14 @@ impl GpuFlowLayout {
             } else {
                 pass.set_pipeline(&self.step_pipeline);
             }
-            pass.set_bind_group(0, &self.step_groups[k % 2], &[offset(k)]);
+            pass.set_bind_group(0, &self.step_groups[self.current], &[offset(k)]);
             pass.dispatch_workgroups(groups(self.node_count), 1, 1);
+            self.current ^= 1;
         }
         pass.set_pipeline(&self.bounds_pipeline);
-        pass.set_bind_group(0, &self.bounds_group, &[offset(out_slot)]);
+        pass.set_bind_group(0, &self.bounds_groups[self.current], &[offset(out_slot)]);
         pass.dispatch_workgroups(1, 1, 1);
-        let out_group = &self.out_group.as_ref().expect("built above").0;
+        let out_group = &self.out_groups.as_ref().expect("built above").0[self.current];
         pass.set_pipeline(&self.write_nodes_pipeline);
         pass.set_bind_group(0, out_group, &[offset(out_slot)]);
         pass.dispatch_workgroups(groups(self.node_count.min(nodes.count())), 1, 1);
@@ -658,8 +685,8 @@ mod tests {
         assert_eq!(pyramid(64).0, [64, 32, 16, 8, 4]);
         assert_eq!(pyramid(32), (vec![32, 16, 8, 4], vec![0, 32_768, 36_864, 37_376], 37_440));
         assert_eq!(RepulsionMode::for_nodes(100), RepulsionMode::Exact);
-        assert_eq!(RepulsionMode::for_nodes(200_000), RepulsionMode::Grid { grid_size: 64 });
-        assert!((0..300_000).step_by(997).all(|n| iterations_for(n).is_multiple_of(2)));
+        assert_eq!(RepulsionMode::for_nodes(200_000), RepulsionMode::Grid { grid_size: 128 });
+        assert!((0..300_000).step_by(997).all(|n| (1..=ITERATIONS_PER_FRAME).contains(&iterations_for(n))));
 
         let module = naga::front::wgsl::parse_str(LAYOUT_SHADER).expect("WGSL parse error");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
@@ -668,7 +695,10 @@ mod tests {
         let entries: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             entries,
-            ["step", "bounds", "write_nodes", "write_edges", "grid_clear", "grid_bin", "grid_scan", "grid_scatter", "grid_level0", "grid_coarsen", "step_grid"]
+            [
+                "step", "bounds", "write_nodes", "write_edges", "grid_clear", "grid_bin", "grid_scan_blocks", "grid_scan_totals",
+                "grid_scan_apply", "grid_scatter", "grid_level0", "grid_coarsen", "step_grid"
+            ]
         );
     }
 
@@ -705,13 +735,21 @@ mod tests {
         out
     }
 
-    /// Runs the real compute pipeline. Skips when no GPU adapter is available (CI).
+    /// Runs the real compute pipeline in both repulsion modes. Skips when no
+    /// GPU adapter is available (CI).
     #[test]
     fn gpu_layout_converges_into_layers_and_feeds_render_buffers() {
         let Some((device, queue)) = test_device() else {
             eprintln!("no GPU adapter available; skipping");
             return;
         };
+        for mode in [RepulsionMode::Exact, RepulsionMode::Grid { grid_size: 32 }] {
+            converges(&device, &queue, mode);
+        }
+    }
+
+    fn converges(device: &wgpu::Device, queue: &wgpu::Queue, mode: RepulsionMode) {
+        let (device, queue) = (device.clone(), queue.clone());
         let traces = crate::agent::simulate::simulate(120, 5);
         let graph = FlowGraph::build(&traces);
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -721,7 +759,8 @@ mod tests {
         points.upload(&device, &queue, &nodes).unwrap();
         lines.upload(&device, &queue, &edges).unwrap();
 
-        let mut layout = GpuFlowLayout::new(&device, &graph);
+        let mut layout = GpuFlowLayout::with_mode(&device, &graph, mode);
+        assert_eq!(layout.mode(), mode);
         layout.set_edge_ends(&device, &queue, &ends);
         let mut frames = 0;
         while !layout.is_settled() {
@@ -751,7 +790,7 @@ mod tests {
         assert!(positions.iter().flatten().all(|v| v.is_finite() && v.abs() <= TARGET_HALF_EXTENT + 1e-2));
         let x = |n: usize| positions[n][0];
         let end_x = x(END_OK).max(x(END_FAILED));
-        assert!((3..graph.nodes.len()).all(|n| x(START) < x(n) && x(n) < end_x), "layers must read left to right");
+        assert!((3..graph.nodes.len()).all(|n| x(START) < x(n) && x(n) < end_x), "{mode:?}: layers must read left to right");
         // The layout moved the nodes away from their seeds.
         assert_ne!(positions, normalize(&graph.seeds));
 
@@ -759,6 +798,71 @@ mod tests {
         let rendered: Vec<GpuEdge> = read_buffer(&device, &queue, lines.buffer(), edges.len());
         for (e, [from, to]) in rendered.iter().zip(&ends) {
             assert_eq!((e.end, e.start), (positions[*from as usize], positions[*to as usize]));
+        }
+    }
+
+    /// Graph without edges: only repulsion acts once the pulls are zeroed.
+    fn point_cloud(n: usize, seed: u64, clustered: bool) -> FlowGraph {
+        use crate::agent::flow::FlowNode;
+        let mut rng = crate::dataset::Rng::new(seed);
+        // Dense clusters plus a uniform background: both near- and far-field matter.
+        let centers: Vec<[f32; 3]> = (0..12).map(|_| [rng.gaussian() * 120.0, rng.gaussian() * 120.0, rng.gaussian() * 40.0]).collect();
+        let seeds = (0..n)
+            .map(|i| {
+                if !clustered || i % 4 == 0 {
+                    [rng.gaussian() * 200.0, rng.gaussian() * 200.0, rng.gaussian() * 60.0]
+                } else {
+                    let c = centers[i % centers.len()];
+                    [c[0] + rng.gaussian() * 12.0, c[1] + rng.gaussian() * 12.0, c[2] + rng.gaussian() * 6.0]
+                }
+            })
+            .collect();
+        let nodes = (0..n).map(|i| FlowNode { name: format!("n{i}"), ..Default::default() }).collect();
+        FlowGraph { nodes, edges: Vec::new(), paths: Vec::new(), seeds }
+    }
+
+    /// Displacement from the seeds after one iteration of pure repulsion
+    /// (no damping or speed cap, so displacement = 0.02 x force).
+    fn repulsion_displacement(device: &wgpu::Device, queue: &wgpu::Queue, graph: &FlowGraph, mode: RepulsionMode) -> Vec<[f32; 3]> {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let points = PointRenderer::new(device, format, "acc nodes", POINT_SHADER);
+        let lines = LineRenderer::new(device, format, "acc edges", LINE_SHADER);
+        let mut layout = GpuFlowLayout::with_mode(device, graph, mode);
+        layout.physics = Physics { layer_pull: 0.0, depth_pull: 0.0, center_pull: 0.0, damping: 0.0 };
+        layout.temperature = 1e9; // no displacement cap
+        layout.iterations_override = Some(1);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        layout.encode(device, queue, &mut encoder, &points, &lines);
+        queue.submit([encoder.finish()]);
+        assert_eq!(layout.current, 1);
+        let state: Vec<LayoutNode> = read_buffer(device, queue, &layout.state[layout.current], graph.nodes.len());
+        state.iter().zip(&graph.seeds).map(|(s, p)| std::array::from_fn(|a| s.pos[a] - p[a])).collect()
+    }
+
+    /// The grid pyramid must track exact all-pairs repulsion closely.
+    #[test]
+    fn grid_repulsion_matches_exact() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no GPU adapter available; skipping");
+            return;
+        };
+        let len = |v: &[f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        // Grid sizes as chosen by `RepulsionMode::for_nodes` must be accurate on
+        // layout-like (uniform) clouds; 64^3 and up also on extreme clusters
+        // (dense blobs far tighter than a layout ever leaves them).
+        for (clustered, grid_size) in [(false, 32), (false, 64), (false, 128), (true, 64), (true, 128)] {
+        let graph = point_cloud(20_000, 9, clustered);
+        let exact = repulsion_displacement(&device, &queue, &graph, RepulsionMode::Exact);
+            let approx = repulsion_displacement(&device, &queue, &graph, RepulsionMode::Grid { grid_size });
+            let mut errors: Vec<f32> = exact
+                .iter()
+                .zip(&approx)
+                .map(|(e, a)| len(&std::array::from_fn(|k| a[k] - e[k])) / len(e).max(1e-6))
+                .collect();
+            errors.sort_by(f32::total_cmp);
+            let q = |p: f64| errors[((errors.len() - 1) as f64 * p) as usize];
+            println!("clustered {clustered} grid {grid_size}: relative error p50 {:.4}  p90 {:.4}  p99 {:.4}", q(0.5), q(0.9), q(0.99));
+            assert!(q(0.5) < 0.02 && q(0.9) < 0.03 && q(0.99) < 0.06, "clustered {clustered} grid {grid_size}");
         }
     }
 
@@ -771,13 +875,15 @@ mod tests {
             eprintln!("no GPU adapter available; skipping");
             return;
         };
-        for n in [2_000usize, 10_000, 50_000] {
+        for n in [5_000usize, 20_000, 50_000, 100_000, 200_000] {
             let mut rng = crate::dataset::Rng::new(n as u64);
             let nodes: Vec<FlowNode> = (0..n).map(|i| FlowNode { name: format!("n{i}"), layer: (i % 25) as u32, ..Default::default() }).collect();
             let edges: Vec<FlowEdge> = (0..n * 2)
                 .map(|_| FlowEdge { from: (rng.next_u64() % n as u64) as usize, to: (rng.next_u64() % n as u64) as usize, count: 1 + (rng.next_u64() % 50) as u32, failed_runs: 0 })
                 .collect();
-            let seeds = (0..n).map(|_| [rng.gaussian() * 50.0, rng.gaussian() * 50.0, rng.gaussian() * 10.0]).collect();
+            // Layout-like density: neighbors roughly IDEAL_DISTANCE apart.
+            let spread = flow::IDEAL_DISTANCE * 0.5 * (n as f32).sqrt();
+            let seeds = (0..n).map(|_| [rng.gaussian() * spread, rng.gaussian() * spread, rng.gaussian() * spread * 0.3]).collect();
             let graph = FlowGraph { nodes, edges, paths: Vec::new(), seeds };
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let mut points = PointRenderer::new(&device, format, "bench nodes", POINT_SHADER);
@@ -785,27 +891,29 @@ mod tests {
             let (gn, ge, ends) = graph.geometry(FlowStyle::default(), &normalize(&graph.seeds));
             points.upload(&device, &queue, &gn).unwrap();
             lines.upload(&device, &queue, &ge).unwrap();
-            let mut layout = GpuFlowLayout::new(&device, &graph);
-            layout.set_edge_ends(&device, &queue, &ends);
-            let frame = |layout: &mut GpuFlowLayout| {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                layout.encode(&device, &queue, &mut encoder, &points, &lines);
-                queue.submit([encoder.finish()]);
-                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            };
-            frame(&mut layout); // warm-up (pipeline creation, first dispatch)
-            let frames = 10;
-            let t0 = std::time::Instant::now();
-            for _ in 0..frames {
-                frame(&mut layout);
+            let mut modes = vec![RepulsionMode::Grid { grid_size: 32 }, RepulsionMode::Grid { grid_size: 64 }, RepulsionMode::Grid { grid_size: 128 }];
+            if n <= 50_000 {
+                modes.insert(0, RepulsionMode::Exact);
             }
-            let iterations = iterations_for(n as u32);
-            let frame_ms = t0.elapsed().as_secs_f64() * 1e3 / frames as f64;
-            println!(
-                "{n:>6} nodes, {:>6} edges: {:.3} ms / iteration, {iterations} per frame = {frame_ms:.2} ms / frame",
-                graph.edges.len(),
-                frame_ms / iterations as f64
-            );
+            for mode in modes {
+                let mut layout = GpuFlowLayout::with_mode(&device, &graph, mode);
+                layout.set_edge_ends(&device, &queue, &ends);
+                layout.iterations_override = Some(2);
+                let frame = |layout: &mut GpuFlowLayout| {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    layout.encode(&device, &queue, &mut encoder, &points, &lines);
+                    queue.submit([encoder.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                };
+                frame(&mut layout); // warm-up
+                let frames = 10;
+                let t0 = std::time::Instant::now();
+                for _ in 0..frames {
+                    frame(&mut layout);
+                }
+                let per_iteration = t0.elapsed().as_secs_f64() * 1e3 / (frames * 2) as f64;
+                println!("{n:>7} nodes {:>7} edges  {mode:<28?} {per_iteration:>8.3} ms / iteration", graph.edges.len());
+            }
         }
     }
 }

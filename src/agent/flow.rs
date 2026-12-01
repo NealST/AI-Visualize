@@ -225,16 +225,24 @@ impl FlowGraph {
         // Seed positions on their layer with deterministic jitter.
         let mid = (deepest + 1) as f32 * 0.5;
         let mut rng = Rng::new(0xF10E);
+        // Spread each layer so its nodes start roughly IDEAL_DISTANCE apart:
+        // huge graphs then neither start crushed together (slow, inaccurate
+        // grid repulsion) nor need hundreds of iterations to unfold.
+        let mut per_layer: HashMap<u32, u32> = HashMap::new();
+        for node in &nodes {
+            *per_layer.entry(node.layer).or_default() += 1;
+        }
         let seeds = nodes
             .iter()
             .enumerate()
             .map(|(n, node)| {
                 let x = (node.layer as f32 - mid) * LAYER_SPACING;
+                let spread = (IDEAL_DISTANCE * 0.5 * (per_layer[&node.layer] as f32).sqrt()).max(10.0);
                 match n {
                     START => [x, 0.0, 0.0],
                     END_OK => [x, 6.0, 0.0],
                     END_FAILED => [x, -6.0, 0.0],
-                    _ => [x, rng.gaussian() * 10.0, rng.gaussian() * 3.0],
+                    _ => [x, rng.gaussian() * spread, rng.gaussian() * spread * 0.3],
                 }
             })
             .collect();

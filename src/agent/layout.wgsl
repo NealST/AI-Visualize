@@ -86,7 +86,7 @@ struct RenderEdge {
 @group(0) @binding(9) var<storage, read> edge_ends: array<vec2<u32>>;
 @group(0) @binding(10) var<storage, read_write> render_edges: array<RenderEdge>;
 // grid (approximate repulsion). With C = grid_size^3 and n = node_count:
-//   atomics:    counts [0, C) | scatter cursors [C, 2C) | fixed-point position sums [2C, 5C)
+//   atomics:    counts [0, C) | scatter cursors [C, 2C) | fixed-point position sums [2C, 5C) | scan block totals
 //   index_data: cell starts [0, C] | node ids sorted by cell [C+1, C+1+n) | node cells [C+1+n, C+1+2n)
 //   levels:     per pyramid cell (center of mass, count)
 @group(0) @binding(11) var<storage, read> index_data: array<u32>;
@@ -226,8 +226,9 @@ fn write_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Fixed-point scale for atomic position sums (positions normalized to the grid cube).
 const FIXED: f32 = 16384.0;
-/// Neighboring cells with more nodes than this are summarized as point masses.
-const NEAR_EXACT_CAP: u32 = 128u;
+/// Neighboring cells with more nodes than this are summarized as point masses
+/// (only in pathological crowding: layouts spread nodes ~IDEAL apart).
+const NEAR_EXACT_CAP: u32 = 1024u;
 
 fn cell_total() -> u32 {
     let g = params.grid_size;
@@ -286,38 +287,84 @@ fn grid_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 var<workgroup> partial: array<u32, 256>;
 
-/// Exclusive prefix sum of cell counts (single workgroup): cell starts + scatter cursors.
+/// Cells per scan block (256 threads x 8 cells).
+const SCAN_BLOCK: u32 = 2048u;
+
+fn block_count() -> u32 {
+    return (cell_total() + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+}
+
+/// Exclusive scan of `partial` (Hillis-Steele); returns this thread's prefix.
+fn workgroup_exclusive_scan(lid: u32, value: u32) -> u32 {
+    partial[lid] = value;
+    workgroupBarrier();
+    for (var offset = 1u; offset < TILE; offset = offset * 2u) {
+        var v = 0u;
+        if (lid >= offset) {
+            v = partial[lid - offset];
+        }
+        workgroupBarrier();
+        partial[lid] = partial[lid] + v;
+        workgroupBarrier();
+    }
+    return partial[lid] - value;
+}
+
+// Parallel exclusive prefix sum of the cell counts (cell starts + scatter
+// cursors) in three passes: per-block scan, scan of block totals, apply.
+// Block totals live after the fixed-point sums: atomics[5C + block].
+
 @compute @workgroup_size(256)
-fn grid_scan(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn grid_scan_blocks(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let total = cell_total();
-    let chunk = (total + TILE - 1u) / TILE;
-    let begin = min(lid.x * chunk, total);
-    let end = min(begin + chunk, total);
+    let begin = min(wid.x * SCAN_BLOCK + lid.x * 8u, total);
+    let end = min(begin + 8u, total);
     var sum = 0u;
     for (var c = begin; c < end; c = c + 1u) {
         sum = sum + atomicLoad(&atomics[c]);
     }
-    partial[lid.x] = sum;
-    workgroupBarrier();
-    // Hillis-Steele inclusive scan over the 256 chunk sums.
-    for (var offset = 1u; offset < TILE; offset = offset * 2u) {
-        var v = 0u;
-        if (lid.x >= offset) {
-            v = partial[lid.x - offset];
-        }
-        workgroupBarrier();
-        partial[lid.x] = partial[lid.x] + v;
-        workgroupBarrier();
-    }
-    var running = partial[lid.x] - sum;
+    var running = workgroup_exclusive_scan(lid.x, sum);
     for (var c = begin; c < end; c = c + 1u) {
-        index_rw[c] = running;
-        atomicStore(&atomics[total + c], running);
+        index_rw[c] = running; // relative to the block for now
         running = running + atomicLoad(&atomics[c]);
+    }
+    if (lid.x == TILE - 1u) {
+        atomicStore(&atomics[5u * total + wid.x], partial[TILE - 1u]);
+    }
+}
+
+@compute @workgroup_size(256)
+fn grid_scan_totals(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = cell_total();
+    let blocks = block_count();
+    let chunk = (blocks + TILE - 1u) / TILE;
+    let begin = min(lid.x * chunk, blocks);
+    let end = min(begin + chunk, blocks);
+    var sum = 0u;
+    for (var b = begin; b < end; b = b + 1u) {
+        sum = sum + atomicLoad(&atomics[5u * total + b]);
+    }
+    var running = workgroup_exclusive_scan(lid.x, sum);
+    for (var b = begin; b < end; b = b + 1u) {
+        let block_sum = atomicLoad(&atomics[5u * total + b]);
+        atomicStore(&atomics[5u * total + b], running);
+        running = running + block_sum;
     }
     if (lid.x == TILE - 1u) {
         index_rw[total] = partial[TILE - 1u];
     }
+}
+
+@compute @workgroup_size(256)
+fn grid_scan_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = cell_total();
+    let c = gid.x;
+    if (c >= total) {
+        return;
+    }
+    let start = index_rw[c] + atomicLoad(&atomics[5u * total + c / SCAN_BLOCK]);
+    index_rw[c] = start;
+    atomicStore(&atomics[total + c], start);
 }
 
 @compute @workgroup_size(256)
